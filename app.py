@@ -1,4 +1,4 @@
-# app.py (V109 : RGPD — /confidentialite, logs sanitisés, rappel IA, /oubliemoi complet)
+# app.py (V110 : Prod — rate-limiting, fallback LLM GPU, CI)
 # ==============================================================================
 import os
 import sys
@@ -15,6 +15,7 @@ from io import BytesIO
 from dotenv import load_dotenv
 from db import MemoryStore
 from tts import build_tts, TTSPort
+from rate_limiter import RateLimiter
 
 # --- LOGGING ---
 logging.basicConfig(
@@ -22,7 +23,7 @@ logging.basicConfig(
     level=logging.INFO,
     handlers=[logging.StreamHandler(sys.stdout)]
 )
-logger = logging.getLogger("sophia.v109")
+logger = logging.getLogger("sophia.v110")
 load_dotenv()
 
 # --- CONFIG ---
@@ -30,6 +31,14 @@ TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 TOGETHER_API_KEY = os.getenv("TOGETHER_API_KEY")
 MODEL_API_URL = "https://api.together.xyz/v1/chat/completions"
 MODEL_NAME = "meta-llama/Llama-3.3-70B-Instruct-Turbo"
+
+# Fallback LLM — GPU interne (OpenAI-compatible), optionnel
+FALLBACK_API_URL = os.getenv("FALLBACK_API_URL")
+FALLBACK_API_KEY = os.getenv("FALLBACK_API_KEY", "")
+
+# Rate-limiting — configurable via .env
+RATE_LIMIT_MAX = int(os.getenv("RATE_LIMIT_MAX", "20"))
+RATE_LIMIT_WINDOW = int(os.getenv("RATE_LIMIT_WINDOW", "60"))
 
 DANGER_KEYWORDS = [
     r"suicid", r"mourir", r"me tuer", r"me pendre", r"me tirer une balle",
@@ -184,24 +193,40 @@ class SophiaBrain:
         g = genre if genre in ["F", "M"] else "N"
         return random.choice(NICKNAMES[g])
 
-    async def generate_response(self, messages, temperature=0.6):
+    async def _call_api(self, url: str, api_key: str, messages: list, temperature: float) -> str | None:
+        """Appelle un endpoint OpenAI-compatible. Retourne le texte ou None."""
         payload = {
-            "model": MODEL_NAME, 
-            "messages": messages, 
-            "temperature": temperature, 
-            "max_tokens": 500, 
-            "top_p": 0.8
+            "model": MODEL_NAME,
+            "messages": messages,
+            "temperature": temperature,
+            "max_tokens": 500,
+            "top_p": 0.8,
         }
-        headers = {"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"}
-        
+        headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
         async with httpx.AsyncClient() as client:
             try:
-                r = await client.post(MODEL_API_URL, json=payload, headers=headers, timeout=30.0)
+                r = await client.post(url, json=payload, headers=headers, timeout=30.0)
                 if r.status_code == 200:
                     content = r.json()["choices"][0]["message"]["content"].strip()
                     return content.replace("En tant qu'intelligence artificielle", "En tant que Sophia").strip()
             except Exception as e:
-                logger.error(f"API Error: {e}")
+                logger.error(f"LLM API error ({url[:40]}…): {e}")
+        return None
+
+    async def generate_response(self, messages, temperature=0.6):
+        # Tentative principale — Together API
+        result = await self._call_api(MODEL_API_URL, self.api_key, messages, temperature)
+        if result:
+            return result
+
+        # Fallback — GPU interne (OpenAI-compatible)
+        if FALLBACK_API_URL:
+            logger.warning("⚠️ Together indisponible — tentative fallback GPU interne")
+            result = await self._call_api(FALLBACK_API_URL, FALLBACK_API_KEY, messages, temperature)
+            if result:
+                return result
+
+        logger.error("❌ Tous les LLM indisponibles — message de fallback envoyé")
         return "Je suis là, continue de me parler si tu en as besoin..."
 
 # --- CLASSE BOT ---
@@ -210,6 +235,7 @@ class SophiaBot:
         self.brain = SophiaBrain()
         self.store = MemoryStore()
         self.tts: TTSPort = build_tts(ELEVENLABS_API_KEY, ELEVENLABS_VOICE_ID, ELEVENLABS_MODEL_ID)
+        self.rate_limiter = RateLimiter(max_messages=RATE_LIMIT_MAX, window_seconds=RATE_LIMIT_WINDOW)
         if not TELEGRAM_BOT_TOKEN:
             logger.critical("❌ TOKEN TELEGRAM MANQUANT !")
             sys.exit(1)
@@ -294,6 +320,15 @@ class SophiaBot:
     async def handle_message(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         user_id = update.effective_chat.id
         msg = update.message.text.strip()
+
+        # Rate-limiting — avant tout traitement
+        if not self.rate_limiter.is_allowed(user_id):
+            logger.warning(f"🚦 Rate limit atteint pour {user_id}")
+            await update.message.reply_text(
+                "Tu m'envoies beaucoup de messages d'un coup. "
+                "Prends une grande inspiration — je suis là, on a le temps. ❤️"
+            )
+            return
 
         # Restaure le profil depuis la DB si le bot a redémarré
         self._load_user(user_id, context)
@@ -563,5 +598,5 @@ class SophiaBot:
 # --- MAIN ---
 if __name__ == "__main__":
     bot = SophiaBot()
-    logger.info("🚀 Sophia V109 (RGPD — /confidentialite, logs sanitises, rappel IA) en ligne...")
+    logger.info("🚀 Sophia V110 (Prod — rate-limit, fallback GPU, CI) en ligne...")
     bot.app.run_polling(drop_pending_updates=True)

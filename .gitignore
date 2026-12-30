@@ -6,3 +6,10 @@ venv/
 
 # Dossiers de cache Python
 __pycache__/
+
+# Base de données locale (données utilisateurs — JAMAIS committer)
+*.db
+*.sqlite
+
+# Artefacts pytest
+.pytest_cache/
