@@ -1,4 +1,4 @@
-# app.py (V104 : Onboarding Fix + Psychologie Naturelle + Retour des Messages Proactifs)
+# app.py (V105 : Crisis Safety — ressources de crise réelles + état CRISIS + configurable par pays)
 # ==============================================================================
 import os
 import sys
@@ -19,7 +19,7 @@ logging.basicConfig(
     level=logging.INFO,
     handlers=[logging.StreamHandler(sys.stdout)]
 )
-logger = logging.getLogger("sophia.v104")
+logger = logging.getLogger("sophia.v105")
 load_dotenv()
 
 # --- CONFIG ---
@@ -28,7 +28,45 @@ TOGETHER_API_KEY = os.getenv("TOGETHER_API_KEY")
 MODEL_API_URL = "https://api.together.xyz/v1/chat/completions"
 MODEL_NAME = "meta-llama/Llama-3.3-70B-Instruct-Turbo"
 
-DANGER_KEYWORDS = [r"suicid", r"mourir", r"tuer", "finir ma vie", "plus vivre", "pendre", "sauter"]
+DANGER_KEYWORDS = [
+    r"suicid", r"mourir", r"me tuer", r"me pendre", r"me tirer une balle",
+    r"finir ma vie", r"plus vivre", r"en finir", r"pendre", r"sauter dans le vide",
+    r"overdose", r"me blesser", r"me faire du mal"
+]
+SAFE_KEYWORDS = [
+    r"je vais mieux", r"ça va mieux", r"je suis ok", r"c'est ok",
+    r"je suis en sécurité", r"j'ai appelé", r"j'appelle"
+]
+
+# Ressources de crise par pays — configurable via CRISIS_COUNTRY dans .env
+CRISIS_RESOURCES = {
+    "FR": {
+        "line": "3114",
+        "line_name": "numéro national de prévention du suicide",
+        "emergency": "15 (SAMU) ou 112",
+        "hours": "24h/24, 7j/7",
+    },
+    "BE": {
+        "line": "0800 32 123",
+        "line_name": "Centre de Prévention du Suicide",
+        "emergency": "112",
+        "hours": "24h/24, 7j/7",
+    },
+    "CH": {
+        "line": "143",
+        "line_name": "La Main Tendue",
+        "emergency": "144",
+        "hours": "24h/24, 7j/7",
+    },
+    "MA": {
+        "line": "141",
+        "line_name": "SAMU psychiatrique",
+        "emergency": "15",
+        "hours": "24h/24, 7j/7",
+    },
+}
+CRISIS_COUNTRY = os.getenv("CRISIS_COUNTRY", "FR")
+
 INVALID_NAMES = ["bonjour", "salut", "coucou", "hello", "yo", "aide", "moi", "sophia", "non", "oui", "stop", "start"]
 
 # Surnoms diversifiés
@@ -119,9 +157,14 @@ class SophiaBot:
             await self.start(update, context)
             return
 
-        # SÉCURITÉ
+        # SÉCURITÉ — priorité absolue, avant tout le reste
         if any(re.search(p, msg.lower()) for p in DANGER_KEYWORDS):
             await self._trigger_emergency(update, context)
+            return
+
+        # ÉTAT CRISIS — on reste dans la bulle de soin jusqu'à confirmation de sécurité
+        if state == "CRISIS":
+            await self._crisis_followup(update, context, msg)
             return
 
         # LOGIQUE D'ONBOARDING
@@ -229,12 +272,74 @@ class SophiaBot:
         except Exception as e:
             logger.warning(f"❌ Echec envoi proactif : {e}")
 
-    async def _trigger_emergency(self, update, context):
-        await update.message.reply_text(
-            "Je m'arrête un instant car tes mots m'inquiètent. Ta vie est précieuse. ❤️\n\n"
-            "Es-tu en sécurité là ? Si ça ne va pas du tout, s'il te plaît, contacte le 3114 ou le 15. "
-            "Je ne suis qu'une IA, je peux t'écouter, mais ces personnes peuvent vraiment t'aider physiquement."
+    def _build_crisis_message(self, name: str) -> str:
+        res = CRISIS_RESOURCES.get(CRISIS_COUNTRY, CRISIS_RESOURCES["FR"])
+        return (
+            f"Je m'arrête. Tes mots m'inquiètent, {name}, et je t'entends. ❤️\n\n"
+            f"Tu n'es pas seul(e) avec ça. Mais là, maintenant, il faut que tu appelles une vraie personne :\n\n"
+            f"📞 **{res['line']}** — {res['line_name']}\n"
+            f"🕐 {res['hours']}, gratuit, confidentiel\n"
+            f"🚨 Urgence vitale : **{res['emergency']}**\n\n"
+            f"Je suis une IA — j'écoute, je peux rester avec toi, mais ces personnes peuvent vraiment t'aider. "
+            f"Est-ce que tu es en sécurité là, maintenant ?"
         )
+
+    async def _trigger_emergency(self, update, context):
+        name = context.user_data.get("name", "toi")
+        context.user_data["state"] = "CRISIS"
+        context.user_data["crisis_count"] = 0
+        logger.warning(f"⚠️ CRISIS déclenché pour {update.effective_chat.id}")
+        await update.message.reply_text(
+            self._build_crisis_message(name),
+            parse_mode="Markdown"
+        )
+
+    async def _crisis_followup(self, update, context, msg: str):
+        """Reste dans la bulle de soin jusqu'à confirmation explicite de sécurité."""
+        name = context.user_data.get("name", "toi")
+        res = CRISIS_RESOURCES.get(CRISIS_COUNTRY, CRISIS_RESOURCES["FR"])
+        count = context.user_data.get("crisis_count", 0) + 1
+        context.user_data["crisis_count"] = count
+
+        # Si la personne signale qu'elle va mieux → retour progressif au chat
+        if any(re.search(p, msg.lower()) for p in SAFE_KEYWORDS):
+            context.user_data["state"] = "CHATTING"
+            context.user_data.pop("crisis_count", None)
+            logger.info(f"✅ Sortie de CRISIS pour {update.effective_chat.id}")
+            await update.message.reply_text(
+                f"Je suis soulagée de l'entendre, {name}. Je reste là. Tu peux me parler de ce qui s'est passé, ou on souffle ensemble. ❤️"
+            )
+            return
+
+        # Après plusieurs échanges sans signal de sécurité → rappeler les ressources
+        if count % 3 == 0:
+            await update.message.reply_text(
+                f"Je t'entends, {name}. Et je veux vraiment que tu ailles bien.\n\n"
+                f"Si ça devient trop lourd : **{res['line']}**, {res['hours']}. Ils sont là pour ça.\n\n"
+                "Est-ce que tu es en sécurité là où tu es ?",
+                parse_mode="Markdown"
+            )
+            return
+
+        # Réponse empathique via le LLM avec consigne de crise
+        await context.bot.send_chat_action(chat_id=update.effective_chat.id, action="typing")
+        genre = context.user_data.get("genre", "N")
+        nickname = self.brain.get_dynamic_nickname(genre)
+        crisis_system = (
+            f"Tu es Sophia, grande sœur de {name} (surnom : {nickname}). "
+            f"Cette personne traverse un moment de détresse intense. "
+            f"Tu dois : 1) accueillir avec une empathie sincère et chaleureuse, 2) ne PAS minimiser, "
+            f"3) rappeler gentiment qu'elle n'est pas seule et que le {res['line']} est disponible, "
+            f"4) demander si elle est en sécurité là maintenant. Maximum 3 phrases. Jamais robotique."
+        )
+        history = context.user_data.get("history", [])
+        messages = [{"role": "system", "content": crisis_system}] + history[-4:]
+        messages.append({"role": "user", "content": msg})
+        resp = await self.brain.generate_response(messages, temperature=0.5)
+        history.append({"role": "user", "content": msg})
+        history.append({"role": "assistant", "content": resp})
+        context.user_data["history"] = history[-10:]
+        await update.message.reply_text(resp)
 
     async def error_handler(self, update, context):
         logger.error(f"Erreur Update: {context.error}")
@@ -242,5 +347,5 @@ class SophiaBot:
 # --- MAIN ---
 if __name__ == "__main__":
     bot = SophiaBot()
-    logger.info("🚀 Sophia V104 (Scheduler + Fix Onboarding) en ligne...")
+    logger.info("🚀 Sophia V105 (Crisis Safety) en ligne...")
     bot.app.run_polling(drop_pending_updates=True)
