@@ -1,4 +1,4 @@
-# app.py (V106 : Mémoire persistée SQLite — état + historique survivent au redémarrage)
+# app.py (V107 : Modes de présence — clavier persistant 5 rituels)
 # ==============================================================================
 import os
 import sys
@@ -20,7 +20,7 @@ logging.basicConfig(
     level=logging.INFO,
     handlers=[logging.StreamHandler(sys.stdout)]
 )
-logger = logging.getLogger("sophia.v106")
+logger = logging.getLogger("sophia.v107")
 load_dotenv()
 
 # --- CONFIG ---
@@ -69,6 +69,59 @@ CRISIS_RESOURCES = {
 CRISIS_COUNTRY = os.getenv("CRISIS_COUNTRY", "FR")
 
 INVALID_NAMES = ["bonjour", "salut", "coucou", "hello", "yo", "aide", "moi", "sophia", "non", "oui", "stop", "start"]
+
+# Modes de présence — clavier persistant en bas de l'écran
+PRESENCE_MODES = {
+    "🫂 Vider son sac": {
+        "instruction": (
+            "La personne veut se libérer de quelque chose qui pèse. "
+            "Écoute sans juger, sans minimiser, sans donner de conseils sauf si elle le demande. "
+            "Invite-la à parler, montre que tu es là pour de vrai."
+        ),
+        "intro": "Je suis là. Lâche tout, je t'écoute. ❤️",
+    },
+    "☀️ Coup de boost": {
+        "instruction": (
+            "La personne a besoin d'énergie et de motivation. "
+            "Sois chaleureuse, encourage-la avec sincérité — pas de pep-talk creux. "
+            "Rappelle-lui une force concrète ou demande ce qu'elle affronte."
+        ),
+        "intro": "On se booste. Qu'est-ce qui se passe ? ☀️",
+    },
+    "🌬️ Souffle": {
+        "instruction": (
+            "La personne est stressée ou submergée et veut souffler. "
+            "Guide-la vers le calme avec douceur — propose une petite respiration ou un mot apaisant. "
+            "Maximum 2 phrases, très douces, pas de questions ouvertes."
+        ),
+        "intro": "Respire. Ferme les yeux une seconde si tu peux. 🌬️",
+    },
+    "🎉 Fierté": {
+        "instruction": (
+            "La personne veut partager une fierté ou une victoire. "
+            "Célèbre avec elle de façon sincère et chaleureuse, sans en faire trop. "
+            "Montre que tu es vraiment contente pour elle."
+        ),
+        "intro": "Oh j'adore ça. Raconte-moi ! 🎉",
+    },
+    "🌙 Mot du soir": {
+        "instruction": (
+            "C'est l'heure de dormir. Envoie un mot doux, court, qui aide à poser la journée "
+            "et à s'endormir en paix. Maximum 2 phrases. Pas de question."
+        ),
+        "intro": "Un mot avant que tu fermes les yeux… 🌙",
+    },
+}
+
+PRESENCE_KEYBOARD = ReplyKeyboardMarkup(
+    [
+        ["🫂 Vider son sac", "☀️ Coup de boost"],
+        ["🌬️ Souffle", "🎉 Fierté"],
+        ["🌙 Mot du soir"],
+    ],
+    resize_keyboard=True,
+    is_persistent=True,
+)
 
 # Surnoms diversifiés
 NICKNAMES = {
@@ -240,13 +293,44 @@ class SophiaBot:
 
             await update.message.reply_text(
                 f"C'est noté {nickname}. Je t'écoute. Qu'est-ce qui pèse sur ton cœur aujourd'hui ?",
-                reply_markup=ReplyKeyboardRemove()
+                reply_markup=PRESENCE_KEYBOARD,
             )
             return
 
         # CHAT LIBRE
         if state == "CHATTING":
-            await self._chat_flow(update, context, msg)
+            if msg in PRESENCE_MODES:
+                await self._mode_flow(update, context, msg)
+            else:
+                await self._chat_flow(update, context, msg)
+
+    async def _mode_flow(self, update, context, mode_key: str):
+        """Répond immédiatement dans le registre du mode sélectionné."""
+        user_id = update.effective_chat.id
+        await context.bot.send_chat_action(chat_id=user_id, action="typing")
+
+        mode = PRESENCE_MODES[mode_key]
+        name = context.user_data.get("name", "mon ami(e)")
+        genre = context.user_data.get("genre", "N")
+        nickname = self.brain.get_dynamic_nickname(genre)
+
+        system_prompt = (
+            f"Tu es Sophia, grande sœur de {name} (surnom : {nickname}).\n\n"
+            f"{mode['instruction']}\n\n"
+            f"Style : chaleureux, solide, jamais robotique. Maximum 3 phrases."
+        )
+
+        history = self.store.get_history(user_id, limit=4)
+        messages = [{"role": "system", "content": system_prompt}] + history
+        messages.append({"role": "user", "content": mode_key})
+
+        resp = await self.brain.generate_response(messages, temperature=0.65)
+
+        self.store.append_history(user_id, "user", mode_key)
+        self.store.append_history(user_id, "assistant", resp)
+
+        logger.info(f"🎛️ Mode '{mode_key}' activé pour {user_id}")
+        await update.message.reply_text(resp, reply_markup=PRESENCE_KEYBOARD)
 
     async def _chat_flow(self, update, context, msg):
         user_id = update.effective_chat.id
@@ -280,7 +364,7 @@ class SophiaBot:
         self.store.append_history(user_id, "user", msg)
         self.store.append_history(user_id, "assistant", resp)
 
-        await update.message.reply_text(resp)
+        await update.message.reply_text(resp, reply_markup=PRESENCE_KEYBOARD)
 
     # --- SCHEDULER (Messages automatiques) ---
     def _setup_schedule(self, context, chat_id):
@@ -403,5 +487,5 @@ class SophiaBot:
 # --- MAIN ---
 if __name__ == "__main__":
     bot = SophiaBot()
-    logger.info("🚀 Sophia V106 (Mémoire persistée SQLite) en ligne...")
+    logger.info("🚀 Sophia V107 (Modes de présence — 5 rituels) en ligne...")
     bot.app.run_polling(drop_pending_updates=True)
