@@ -23,15 +23,21 @@ def init_db(db_path: str = DB_PATH) -> None:
     with sqlite3.connect(db_path) as conn:
         conn.execute("""
             CREATE TABLE IF NOT EXISTS users (
-                user_id    INTEGER PRIMARY KEY,
-                name       TEXT,
-                genre      TEXT,
-                state      TEXT    DEFAULT 'ASK_NAME',
-                crisis_count INTEGER DEFAULT 0,
-                created_at TEXT    DEFAULT (datetime('now')),
-                updated_at TEXT    DEFAULT (datetime('now'))
+                user_id        INTEGER PRIMARY KEY,
+                name           TEXT,
+                genre          TEXT,
+                state          TEXT    DEFAULT 'ASK_NAME',
+                crisis_count   INTEGER DEFAULT 0,
+                exchange_count INTEGER DEFAULT 0,
+                created_at     TEXT    DEFAULT (datetime('now')),
+                updated_at     TEXT    DEFAULT (datetime('now'))
             )
         """)
+        # Migration douce : ajoute la colonne si elle manque (DB existante)
+        try:
+            conn.execute("ALTER TABLE users ADD COLUMN exchange_count INTEGER DEFAULT 0")
+        except Exception:
+            pass
         conn.execute("""
             CREATE TABLE IF NOT EXISTS history (
                 id         INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -46,7 +52,7 @@ def init_db(db_path: str = DB_PATH) -> None:
 
 
 class MemoryStore:
-    _ALLOWED_USER_FIELDS = {"name", "genre", "state", "crisis_count"}
+    _ALLOWED_USER_FIELDS = {"name", "genre", "state", "crisis_count", "exchange_count"}
 
     def __init__(self, db_path: str = None):
         self.db_path = db_path or DB_PATH
@@ -128,6 +134,14 @@ class MemoryStore:
     # ------------------------------------------------------------------
     # RGPD
     # ------------------------------------------------------------------
+
+    def count_history(self, user_id: int) -> int:
+        """Retourne le nombre total de messages stockés pour cet utilisateur."""
+        with self._conn() as conn:
+            row = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM history WHERE user_id = ?", (user_id,)
+            ).fetchone()
+        return row["cnt"] if row else 0
 
     def delete_user(self, user_id: int) -> None:
         """Efface toutes les données d'un utilisateur (commande /oubliemoi)."""

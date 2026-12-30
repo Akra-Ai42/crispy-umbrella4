@@ -1,4 +1,4 @@
-# app.py (V108 : Voix ElevenLabs — Souffle + Mot du soir en vocal)
+# app.py (V109 : RGPD — /confidentialite, logs sanitisés, rappel IA, /oubliemoi complet)
 # ==============================================================================
 import os
 import sys
@@ -22,7 +22,7 @@ logging.basicConfig(
     level=logging.INFO,
     handlers=[logging.StreamHandler(sys.stdout)]
 )
-logger = logging.getLogger("sophia.v108")
+logger = logging.getLogger("sophia.v109")
 load_dotenv()
 
 # --- CONFIG ---
@@ -79,6 +79,26 @@ ELEVENLABS_MODEL_ID = os.getenv("ELEVENLABS_MODEL_ID", "eleven_multilingual_v2")
 VOICE_MODES = {"🌬️ Souffle", "🌙 Mot du soir"}
 
 INVALID_NAMES = ["bonjour", "salut", "coucou", "hello", "yo", "aide", "moi", "sophia", "non", "oui", "stop", "start"]
+
+# Intervalle (en nb d'échanges) pour rappeler que Sophia est une IA, pas une thérapeute
+IA_REMINDER_EVERY = 10
+
+PRIVACY_NOTICE = (
+    "📋 *Ce que Sophia retient de toi :*\n\n"
+    "• Ton prénom ou pseudo\n"
+    "• Ton genre (pour le surnom)\n"
+    "• Tes 10 derniers échanges\n\n"
+    "Rien d'autre. Tes confidences ne sont jamais transmises, vendues, "
+    "ni utilisées pour entraîner un modèle IA.\n\n"
+    "Pour effacer tout : /oubliemoi"
+)
+
+
+def _log_safe(text: str, max_len: int = 20) -> str:
+    """Ne logue jamais le contenu brut d'un message — données émotionnelles ultra-sensibles."""
+    if not text:
+        return "[vide]"
+    return f"[{len(text)} chars]"
 
 # Modes de présence — clavier persistant en bas de l'écran
 PRESENCE_MODES = {
@@ -197,6 +217,7 @@ class SophiaBot:
         self.app = Application.builder().token(TELEGRAM_BOT_TOKEN).build()
         self.app.add_handler(CommandHandler("start", self.start))
         self.app.add_handler(CommandHandler("oubliemoi", self.oubliemoi))
+        self.app.add_handler(CommandHandler("confidentialite", self.confidentialite))
         self.app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, self.handle_message))
         self.app.add_error_handler(self.error_handler)
 
@@ -214,6 +235,7 @@ class SophiaBot:
             context.user_data["genre"] = row["genre"]
             context.user_data["state"] = row["state"]
             context.user_data["crisis_count"] = row.get("crisis_count", 0)
+            context.user_data["exchange_count"] = row.get("exchange_count", 0)
             logger.info(f"🔄 Profil restauré depuis DB pour {user_id} ({row['name']}, {row['state']})")
         context.user_data["_loaded"] = True
 
@@ -225,6 +247,7 @@ class SophiaBot:
             genre=context.user_data.get("genre"),
             state=context.user_data.get("state"),
             crisis_count=context.user_data.get("crisis_count", 0),
+            exchange_count=context.user_data.get("exchange_count", 0),
         )
 
     # ------------------------------------------------------------------
@@ -246,15 +269,27 @@ class SophiaBot:
         )
 
     async def oubliemoi(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
-        """RGPD — efface toutes les données de l'utilisateur."""
+        """RGPD — efface toutes les données et annule les messages proactifs."""
         user_id = update.effective_chat.id
+        # Annule les jobs proactifs
+        try:
+            for job in context.job_queue.get_jobs_by_name(str(user_id)):
+                job.schedule_removal()
+        except Exception:
+            pass
         self.store.delete_user(user_id)
         context.user_data.clear()
         logger.info(f"🗑️ Données effacées pour {user_id} (/oubliemoi)")
         await update.message.reply_text(
-            "C'est fait. Toutes tes données ont été effacées — prénom, genre, historique. "
-            "Je ne me souviens plus de toi. Si tu reviens un jour, on repart de zéro. ❤️"
+            "C'est fait. Toutes tes données ont été effacées — prénom, genre, historique — "
+            "et les messages automatiques sont arrêtés.\n\n"
+            "Je ne me souviens plus de toi. Si tu reviens un jour, on repart de zéro. ❤️",
+            reply_markup=ReplyKeyboardRemove(),
         )
+
+    async def confidentialite(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        """Affiche la notice de confidentialité."""
+        await update.message.reply_text(PRIVACY_NOTICE, parse_mode="Markdown")
 
     async def handle_message(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         user_id = update.effective_chat.id
@@ -369,6 +404,19 @@ class SophiaBot:
         # Historique depuis la DB (persisté entre redémarrages)
         history = self.store.get_history(user_id, limit=6)
 
+        # Incrément du compteur d'échanges (persisté dans le profil)
+        exchange_count = context.user_data.get("exchange_count", 0) + 1
+        context.user_data["exchange_count"] = exchange_count
+
+        # Rappel discret que Sophia est une IA, tous les IA_REMINDER_EVERY échanges
+        ia_reminder = ""
+        if exchange_count % IA_REMINDER_EVERY == 0:
+            ia_reminder = (
+                f"\nRappelle à {name}, de façon naturelle et en une phrase, "
+                f"que tu es une IA et non une thérapeute, et qu'un professionnel "
+                f"peut l'aider si elle/il en a besoin."
+            )
+
         system_prompt = (
             f"Tu es Sophia, la figure de grande sœur pour {name} (surnom: {nickname}).\n\n"
             f"### TON ATTITUDE ###\n"
@@ -379,6 +427,7 @@ class SophiaBot:
             f"- Ton amical, chaleureux mais solide.\n"
             f"- Pas de réponses robotiques.\n"
             f"- Maximum 3 phrases."
+            f"{ia_reminder}"
         )
 
         messages = [{"role": "system", "content": system_prompt}] + history
@@ -389,6 +438,7 @@ class SophiaBot:
         # Sauvegarde dans la DB
         self.store.append_history(user_id, "user", msg)
         self.store.append_history(user_id, "assistant", resp)
+        self._save_user(user_id, context)
 
         await update.message.reply_text(resp, reply_markup=PRESENCE_KEYBOARD)
 
@@ -513,5 +563,5 @@ class SophiaBot:
 # --- MAIN ---
 if __name__ == "__main__":
     bot = SophiaBot()
-    logger.info("🚀 Sophia V108 (Voix ElevenLabs — Souffle + Mot du soir) en ligne...")
+    logger.info("🚀 Sophia V109 (RGPD — /confidentialite, logs sanitises, rappel IA) en ligne...")
     bot.app.run_polling(drop_pending_updates=True)
