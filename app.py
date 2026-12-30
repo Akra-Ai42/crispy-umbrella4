@@ -1,4 +1,4 @@
-# app.py (V107 : Modes de présence — clavier persistant 5 rituels)
+# app.py (V108 : Voix ElevenLabs — Souffle + Mot du soir en vocal)
 # ==============================================================================
 import os
 import sys
@@ -11,8 +11,10 @@ import pytz
 from datetime import time as dt_time
 from telegram import Update, ReplyKeyboardMarkup, ReplyKeyboardRemove
 from telegram.ext import Application, CommandHandler, MessageHandler, ContextTypes, filters
+from io import BytesIO
 from dotenv import load_dotenv
 from db import MemoryStore
+from tts import build_tts, TTSPort
 
 # --- LOGGING ---
 logging.basicConfig(
@@ -20,7 +22,7 @@ logging.basicConfig(
     level=logging.INFO,
     handlers=[logging.StreamHandler(sys.stdout)]
 )
-logger = logging.getLogger("sophia.v107")
+logger = logging.getLogger("sophia.v108")
 load_dotenv()
 
 # --- CONFIG ---
@@ -67,6 +69,14 @@ CRISIS_RESOURCES = {
     },
 }
 CRISIS_COUNTRY = os.getenv("CRISIS_COUNTRY", "FR")
+
+# TTS ElevenLabs — optionnel ; graceful fallback si absent
+ELEVENLABS_API_KEY = os.getenv("ELEVENLABS_API_KEY")
+ELEVENLABS_VOICE_ID = os.getenv("ELEVENLABS_VOICE_ID")
+ELEVENLABS_MODEL_ID = os.getenv("ELEVENLABS_MODEL_ID", "eleven_multilingual_v2")
+
+# Modes qui envoient aussi un message vocal (en plus du texte)
+VOICE_MODES = {"🌬️ Souffle", "🌙 Mot du soir"}
 
 INVALID_NAMES = ["bonjour", "salut", "coucou", "hello", "yo", "aide", "moi", "sophia", "non", "oui", "stop", "start"]
 
@@ -179,6 +189,7 @@ class SophiaBot:
     def __init__(self):
         self.brain = SophiaBrain()
         self.store = MemoryStore()
+        self.tts: TTSPort = build_tts(ELEVENLABS_API_KEY, ELEVENLABS_VOICE_ID, ELEVENLABS_MODEL_ID)
         if not TELEGRAM_BOT_TOKEN:
             logger.critical("❌ TOKEN TELEGRAM MANQUANT !")
             sys.exit(1)
@@ -331,6 +342,21 @@ class SophiaBot:
 
         logger.info(f"🎛️ Mode '{mode_key}' activé pour {user_id}")
         await update.message.reply_text(resp, reply_markup=PRESENCE_KEYBOARD)
+
+        # Voix pour Souffle et Mot du soir
+        if mode_key in VOICE_MODES:
+            await self._send_voice(context, user_id, resp)
+
+    async def _send_voice(self, context, chat_id: int, text: str) -> None:
+        """Synthétise le texte en vocal et l'envoie. Silencieux si TTS indisponible."""
+        await context.bot.send_chat_action(chat_id=chat_id, action="record_voice")
+        try:
+            audio = await self.tts.synthesize(text)
+            if audio:
+                await context.bot.send_voice(chat_id=chat_id, voice=BytesIO(audio))
+                logger.info(f"🎙️ Vocal envoyé à {chat_id}")
+        except Exception as e:
+            logger.warning(f"⚠️ Envoi vocal échoué pour {chat_id}: {e}")
 
     async def _chat_flow(self, update, context, msg):
         user_id = update.effective_chat.id
@@ -487,5 +513,5 @@ class SophiaBot:
 # --- MAIN ---
 if __name__ == "__main__":
     bot = SophiaBot()
-    logger.info("🚀 Sophia V107 (Modes de présence — 5 rituels) en ligne...")
+    logger.info("🚀 Sophia V108 (Voix ElevenLabs — Souffle + Mot du soir) en ligne...")
     bot.app.run_polling(drop_pending_updates=True)
