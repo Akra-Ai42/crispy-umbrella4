@@ -1,4 +1,4 @@
-# app.py (V105 : Crisis Safety — ressources de crise réelles + état CRISIS + configurable par pays)
+# app.py (V106 : Mémoire persistée SQLite — état + historique survivent au redémarrage)
 # ==============================================================================
 import os
 import sys
@@ -12,6 +12,7 @@ from datetime import time as dt_time
 from telegram import Update, ReplyKeyboardMarkup, ReplyKeyboardRemove
 from telegram.ext import Application, CommandHandler, MessageHandler, ContextTypes, filters
 from dotenv import load_dotenv
+from db import MemoryStore
 
 # --- LOGGING ---
 logging.basicConfig(
@@ -19,7 +20,7 @@ logging.basicConfig(
     level=logging.INFO,
     handlers=[logging.StreamHandler(sys.stdout)]
 )
-logger = logging.getLogger("sophia.v105")
+logger = logging.getLogger("sophia.v106")
 load_dotenv()
 
 # --- CONFIG ---
@@ -124,24 +125,55 @@ class SophiaBrain:
 class SophiaBot:
     def __init__(self):
         self.brain = SophiaBrain()
+        self.store = MemoryStore()
         if not TELEGRAM_BOT_TOKEN:
             logger.critical("❌ TOKEN TELEGRAM MANQUANT !")
             sys.exit(1)
-            
+
         self.app = Application.builder().token(TELEGRAM_BOT_TOKEN).build()
         self.app.add_handler(CommandHandler("start", self.start))
+        self.app.add_handler(CommandHandler("oubliemoi", self.oubliemoi))
         self.app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, self.handle_message))
         self.app.add_error_handler(self.error_handler)
+
+    # ------------------------------------------------------------------
+    # Helpers mémoire
+    # ------------------------------------------------------------------
+
+    def _load_user(self, user_id: int, context) -> None:
+        """Charge le profil DB dans context.user_data si absent (après redémarrage)."""
+        if context.user_data.get("_loaded"):
+            return
+        row = self.store.get_user(user_id)
+        if row:
+            context.user_data["name"] = row["name"]
+            context.user_data["genre"] = row["genre"]
+            context.user_data["state"] = row["state"]
+            context.user_data["crisis_count"] = row.get("crisis_count", 0)
+            logger.info(f"🔄 Profil restauré depuis DB pour {user_id} ({row['name']}, {row['state']})")
+        context.user_data["_loaded"] = True
+
+    def _save_user(self, user_id: int, context) -> None:
+        """Persiste l'état courant dans la DB."""
+        self.store.upsert_user(
+            user_id,
+            name=context.user_data.get("name"),
+            genre=context.user_data.get("genre"),
+            state=context.user_data.get("state"),
+            crisis_count=context.user_data.get("crisis_count", 0),
+        )
+
+    # ------------------------------------------------------------------
+    # Handlers
+    # ------------------------------------------------------------------
 
     async def start(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         user_id = update.effective_chat.id
         context.user_data.clear()
         context.user_data["state"] = "ASK_NAME"
-        context.user_data["history"] = []
-        
-        # Activation du planning automatique dès le départ
+        self._save_user(user_id, context)
         self._setup_schedule(context, user_id)
-        
+
         await update.message.reply_text(
             "Salut. C'est Sophia. ✨\n\n"
             "Prends une grande inspiration. Ici, tu peux tout lâcher.\n"
@@ -149,10 +181,25 @@ class SophiaBot:
             reply_markup=ReplyKeyboardRemove()
         )
 
+    async def oubliemoi(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        """RGPD — efface toutes les données de l'utilisateur."""
+        user_id = update.effective_chat.id
+        self.store.delete_user(user_id)
+        context.user_data.clear()
+        logger.info(f"🗑️ Données effacées pour {user_id} (/oubliemoi)")
+        await update.message.reply_text(
+            "C'est fait. Toutes tes données ont été effacées — prénom, genre, historique. "
+            "Je ne me souviens plus de toi. Si tu reviens un jour, on repart de zéro. ❤️"
+        )
+
     async def handle_message(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        user_id = update.effective_chat.id
         msg = update.message.text.strip()
+
+        # Restaure le profil depuis la DB si le bot a redémarré
+        self._load_user(user_id, context)
+
         state = context.user_data.get("state")
-        
         if not state:
             await self.start(update, context)
             return
@@ -173,13 +220,14 @@ class SophiaBot:
             if clean_name.lower() in INVALID_NAMES or len(clean_name) < 2:
                 await update.message.reply_text("Dis-moi juste ton prénom (ou un pseudo), pour que je sache à qui je parle. 😊")
                 return
-            
+
             context.user_data["name"] = clean_name
             context.user_data["state"] = "ASK_GENDER"
-            
+            self._save_user(user_id, context)
+
             keyboard = [['Une Femme 👩', 'Un Homme 👨'], ['Autre / Neutre 👤']]
             await update.message.reply_text(
-                f"Enchantée {clean_name}. Je m'adresse à toi comment ?", 
+                f"Enchantée {clean_name}. Je m'adresse à toi comment ?",
                 reply_markup=ReplyKeyboardMarkup(keyboard, one_time_keyboard=True, resize_keyboard=True)
             )
             return
@@ -187,10 +235,11 @@ class SophiaBot:
         if state == "ASK_GENDER":
             context.user_data["genre"] = "F" if "Femme" in msg else ("M" if "Homme" in msg else "N")
             context.user_data["state"] = "CHATTING"
+            self._save_user(user_id, context)
             nickname = self.brain.get_dynamic_nickname(context.user_data["genre"])
-            
+
             await update.message.reply_text(
-                f"C'est noté {nickname}. Je t'écoute. Qu'est-ce qui pèse sur ton cœur aujourd'hui ?", 
+                f"C'est noté {nickname}. Je t'écoute. Qu'est-ce qui pèse sur ton cœur aujourd'hui ?",
                 reply_markup=ReplyKeyboardRemove()
             )
             return
@@ -200,36 +249,37 @@ class SophiaBot:
             await self._chat_flow(update, context, msg)
 
     async def _chat_flow(self, update, context, msg):
-        await context.bot.send_chat_action(chat_id=update.effective_chat.id, action="typing")
-        
-        history = context.user_data.get("history", [])
+        user_id = update.effective_chat.id
+        await context.bot.send_chat_action(chat_id=user_id, action="typing")
+
         name = context.user_data.get("name", "mon ami(e)")
         genre = context.user_data.get("genre", "N")
         nickname = self.brain.get_dynamic_nickname(genre)
 
-        system_prompt = f"""
-        Tu es Sophia, la figure de grande sœur pour {name} (surnom: {nickname}).
-        
-        ### TON ATTITUDE ###
-        1. **ÉCOUTE ACTIVE** : Si {name} vient de vivre un choc, sois juste dans l'empathie.
-        2. **SINCÉRITÉ** : Ne répète pas systématiquement les mêmes mots ou surnoms.
-        3. **SOUPLESSE** : Ne finis pas systématiquement par une question.
-        
-        ### STYLE ###
-        - Ton amical, chaleureux mais solide.
-        - Pas de réponses robotiques.
-        - Maximum 3 phrases.
-        """
+        # Historique depuis la DB (persisté entre redémarrages)
+        history = self.store.get_history(user_id, limit=6)
 
-        messages = [{"role": "system", "content": system_prompt}] + history[-6:]
+        system_prompt = (
+            f"Tu es Sophia, la figure de grande sœur pour {name} (surnom: {nickname}).\n\n"
+            f"### TON ATTITUDE ###\n"
+            f"1. **ÉCOUTE ACTIVE** : Si {name} vient de vivre un choc, sois juste dans l'empathie.\n"
+            f"2. **SINCÉRITÉ** : Ne répète pas systématiquement les mêmes mots ou surnoms.\n"
+            f"3. **SOUPLESSE** : Ne finis pas systématiquement par une question.\n\n"
+            f"### STYLE ###\n"
+            f"- Ton amical, chaleureux mais solide.\n"
+            f"- Pas de réponses robotiques.\n"
+            f"- Maximum 3 phrases."
+        )
+
+        messages = [{"role": "system", "content": system_prompt}] + history
         messages.append({"role": "user", "content": msg})
-        
+
         resp = await self.brain.generate_response(messages)
-        
-        history.append({"role": "user", "content": msg})
-        history.append({"role": "assistant", "content": resp})
-        context.user_data["history"] = history[-10:]
-        
+
+        # Sauvegarde dans la DB
+        self.store.append_history(user_id, "user", msg)
+        self.store.append_history(user_id, "assistant", resp)
+
         await update.message.reply_text(resp)
 
     # --- SCHEDULER (Messages automatiques) ---
@@ -261,12 +311,13 @@ class SophiaBot:
         job = context.job
         chat_id = job.data["cid"]
         key = job.data["key"]
-        
-        # Récupération dynamique du nom si disponible
-        name = context.application.user_data.get(chat_id, {}).get("name", "toi")
+
+        # Nom depuis la DB (fiable après redémarrage)
+        user = self.store.get_user(chat_id)
+        name = user["name"] if user and user.get("name") else "toi"
         msg = random.choice(PROACTIVE_MSGS[key]).format(name=name)
-        
-        try: 
+
+        try:
             await context.bot.send_message(chat_id, text=msg)
             logger.info(f"📬 Message proactif envoyé à {chat_id}")
         except Exception as e:
@@ -285,10 +336,12 @@ class SophiaBot:
         )
 
     async def _trigger_emergency(self, update, context):
+        user_id = update.effective_chat.id
         name = context.user_data.get("name", "toi")
         context.user_data["state"] = "CRISIS"
         context.user_data["crisis_count"] = 0
-        logger.warning(f"⚠️ CRISIS déclenché pour {update.effective_chat.id}")
+        self._save_user(user_id, context)
+        logger.warning(f"⚠️ CRISIS déclenché pour {user_id}")
         await update.message.reply_text(
             self._build_crisis_message(name),
             parse_mode="Markdown"
@@ -296,6 +349,7 @@ class SophiaBot:
 
     async def _crisis_followup(self, update, context, msg: str):
         """Reste dans la bulle de soin jusqu'à confirmation explicite de sécurité."""
+        user_id = update.effective_chat.id
         name = context.user_data.get("name", "toi")
         res = CRISIS_RESOURCES.get(CRISIS_COUNTRY, CRISIS_RESOURCES["FR"])
         count = context.user_data.get("crisis_count", 0) + 1
@@ -305,7 +359,8 @@ class SophiaBot:
         if any(re.search(p, msg.lower()) for p in SAFE_KEYWORDS):
             context.user_data["state"] = "CHATTING"
             context.user_data.pop("crisis_count", None)
-            logger.info(f"✅ Sortie de CRISIS pour {update.effective_chat.id}")
+            self._save_user(user_id, context)
+            logger.info(f"✅ Sortie de CRISIS pour {user_id}")
             await update.message.reply_text(
                 f"Je suis soulagée de l'entendre, {name}. Je reste là. Tu peux me parler de ce qui s'est passé, ou on souffle ensemble. ❤️"
             )
@@ -313,6 +368,7 @@ class SophiaBot:
 
         # Après plusieurs échanges sans signal de sécurité → rappeler les ressources
         if count % 3 == 0:
+            self._save_user(user_id, context)
             await update.message.reply_text(
                 f"Je t'entends, {name}. Et je veux vraiment que tu ailles bien.\n\n"
                 f"Si ça devient trop lourd : **{res['line']}**, {res['hours']}. Ils sont là pour ça.\n\n"
@@ -322,7 +378,7 @@ class SophiaBot:
             return
 
         # Réponse empathique via le LLM avec consigne de crise
-        await context.bot.send_chat_action(chat_id=update.effective_chat.id, action="typing")
+        await context.bot.send_chat_action(chat_id=user_id, action="typing")
         genre = context.user_data.get("genre", "N")
         nickname = self.brain.get_dynamic_nickname(genre)
         crisis_system = (
@@ -332,13 +388,13 @@ class SophiaBot:
             f"3) rappeler gentiment qu'elle n'est pas seule et que le {res['line']} est disponible, "
             f"4) demander si elle est en sécurité là maintenant. Maximum 3 phrases. Jamais robotique."
         )
-        history = context.user_data.get("history", [])
-        messages = [{"role": "system", "content": crisis_system}] + history[-4:]
+        history = self.store.get_history(user_id, limit=4)
+        messages = [{"role": "system", "content": crisis_system}] + history
         messages.append({"role": "user", "content": msg})
         resp = await self.brain.generate_response(messages, temperature=0.5)
-        history.append({"role": "user", "content": msg})
-        history.append({"role": "assistant", "content": resp})
-        context.user_data["history"] = history[-10:]
+        self.store.append_history(user_id, "user", msg)
+        self.store.append_history(user_id, "assistant", resp)
+        self._save_user(user_id, context)
         await update.message.reply_text(resp)
 
     async def error_handler(self, update, context):
@@ -347,5 +403,5 @@ class SophiaBot:
 # --- MAIN ---
 if __name__ == "__main__":
     bot = SophiaBot()
-    logger.info("🚀 Sophia V105 (Crisis Safety) en ligne...")
+    logger.info("🚀 Sophia V106 (Mémoire persistée SQLite) en ligne...")
     bot.app.run_polling(drop_pending_updates=True)
